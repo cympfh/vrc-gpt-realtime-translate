@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-const DRAIN_TIMEOUT_SECS: u64 = 3;
 
 #[derive(Debug)]
 pub enum AudioChunk {
@@ -104,14 +103,12 @@ pub async fn run_translation_session(
                 }
                 Some(AudioChunk::End) | None => {
                     println!(
-                        "[Translate] Audio stream ended (sent {} chunks total), committing buffer",
+                        "[Translate] Audio stream ended ({} chunks), waiting for server to drain...",
                         chunk_count
                     );
-                    let commit = json!({ "type": "input_audio_buffer.commit" });
-                    let _ = write.send(Message::Text(commit.to_string().into())).await;
-                    // サーバーが残りの翻訳を返すまで待つ
-                    tokio::time::sleep(tokio::time::Duration::from_secs(DRAIN_TIMEOUT_SECS)).await;
-                    println!("[Translate] Drain timeout elapsed, closing WebSocket");
+                    // 送信済み音声の翻訳をサーバーが返し終わるまで待つ
+                    tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+                    println!("[Translate] Closing WebSocket");
                     let _ = write.send(Message::Close(None)).await;
                     break;
                 }
@@ -143,6 +140,11 @@ pub async fn run_translation_session(
                                 .to_string();
                             eprintln!("[Translate] Server error: {}", err_msg);
                             let _ = event_tx.send(TranslateEvent::Error(err_msg));
+                        }
+                        "session.output_audio.delta" => {
+                            let mut e = event.clone();
+                            e["delta"] = serde_json::Value::String("...".to_string());
+                            println!("[Translate] event: session.output_audio.delta body={}", e);
                         }
                         other => {
                             println!("[Translate] event: {} body={}", other, event);
