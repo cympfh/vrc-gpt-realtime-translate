@@ -24,7 +24,7 @@ fn default_alpha() -> f32 {
     -40.0
 }
 fn default_silence_time() -> f32 {
-    1.5
+    1800.0
 }
 fn default_beta() -> f32 {
     -20.0

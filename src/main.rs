@@ -12,6 +12,10 @@ use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use translate::{AudioChunk, TranslateEvent};
 
+/// 1発話の区切りと判定する alpha 無音継続時間（秒）。
+/// `config.silence_time` は WS を完全切断するまでの idle 時間（デフォルト 30 分）。
+const UTTERANCE_COMMIT_SILENCE_SECS: f32 = 1.5;
+
 const LANG_PRESETS: &[(&str, &str)] = &[
     ("JA", "ja"),
     ("EN", "en"),
@@ -88,10 +92,10 @@ struct App {
     state: State,
 
     monitor: Option<AudioMonitor>,
-    // bridge タスクが参照する per-utterance 送信先（None のときはチャンクを捨てる）
+    // bridge タスクが参照する送信先（None のとき = 非発話中、チャンクを捨てる）
     audio_router: Option<Arc<Mutex<Option<UnboundedSender<AudioChunk>>>>>,
-    // 現在の utterance セッションへの送信口
-    audio_tx: Option<UnboundedSender<AudioChunk>>,
+    // 長寿命 WS セッションへの送信口。None なら WS は閉じている
+    session_tx: Option<UnboundedSender<AudioChunk>>,
     event_rx: Option<UnboundedReceiver<TranslateEvent>>,
     tokio_rt: Option<tokio::runtime::Runtime>,
     osc_client: Option<OscClient>,
@@ -138,7 +142,7 @@ impl App {
             state: State::Idle,
             monitor: None,
             audio_router: None,
-            audio_tx: None,
+            session_tx: None,
             event_rx: None,
             tokio_rt: None,
             osc_client: None,
@@ -215,14 +219,13 @@ impl App {
         self.status = "監視中 (発話を待っています)".to_string();
     }
 
-    /// 1発話分の翻訳セッションを開始する。
-    fn start_utterance_session(&mut self) {
+    /// 長寿命 WS セッションを開く（まだ無ければ）。
+    fn open_session_if_needed(&mut self) {
+        if self.session_tx.is_some() {
+            return;
+        }
         let (audio_chunk_tx, audio_chunk_rx) = unbounded_channel::<AudioChunk>();
         let (event_tx, event_rx) = unbounded_channel::<TranslateEvent>();
-
-        if let Some(ref router) = self.audio_router {
-            *router.lock().unwrap() = Some(audio_chunk_tx.clone());
-        }
 
         let api_key = self.config.api_key.clone();
         let target_lang = self.config.target_lang.clone();
@@ -232,44 +235,68 @@ impl App {
                     .await;
             });
         }
-
-        println!("[App] State: Listening -> Speaking (utterance session started)");
-        self.audio_tx = Some(audio_chunk_tx);
+        println!("[App] WS session opened");
+        self.session_tx = Some(audio_chunk_tx);
         self.event_rx = Some(event_rx);
-        self.state = State::Speaking;
-        self.translated_text.clear();
-        self.status = "翻訳中...".to_string();
     }
 
-    /// 無音検出によりセッションを終了し、次の発話を待つ。
-    fn end_utterance_session(&mut self) {
+    /// 発話開始: WS 未接続なら開き、bridge にチャンク転送を許可する。
+    fn begin_utterance(&mut self) {
+        self.open_session_if_needed();
+        if let (Some(router), Some(tx)) = (&self.audio_router, &self.session_tx) {
+            *router.lock().unwrap() = Some(tx.clone());
+        }
+        self.translated_text.clear();
+        self.state = State::Speaking;
+        self.status = "翻訳中...".to_string();
+        println!("[App] State: Listening -> Speaking");
+    }
+
+    /// 1発話終了: bridge の転送を止め、サーバーに commit 指示（WS は維持）。
+    fn commit_current_utterance(&mut self) {
         println!(
-            "[App] Silence detected (>{:.1}s) -> ending utterance session",
-            self.config.silence_time
+            "[App] Utterance silence (>{:.1}s) -> commit (WS stays alive)",
+            UTTERANCE_COMMIT_SILENCE_SECS
         );
         println!("[App] Final translation: {:?}", self.translated_text);
-        if let Some(tx) = self.audio_tx.take() {
-            let _ = tx.send(AudioChunk::End);
-        }
         if let Some(ref router) = self.audio_router {
             *router.lock().unwrap() = None;
+        }
+        if let Some(ref tx) = self.session_tx {
+            let _ = tx.send(AudioChunk::CommitUtterance);
         }
         if let Some(ref m) = self.monitor {
             m.reset_spoken();
         }
-        self.event_rx = None;
         self.state = State::Listening;
         self.status = "監視中 (発話を待っています)".to_string();
     }
 
-    fn stop(&mut self) {
-        println!("[App] State: -> Idle (stopped by user)");
-        if let Some(tx) = self.audio_tx.take() {
-            let _ = tx.send(AudioChunk::End);
-        }
-        if let Some(router) = self.audio_router.take() {
+    /// 長時間無音で WS を完全に閉じる。
+    fn close_idle_session(&mut self) {
+        println!(
+            "[App] Idle silence (>{:.1}s) -> closing WS",
+            self.config.silence_time
+        );
+        if let Some(ref router) = self.audio_router {
             *router.lock().unwrap() = None;
         }
+        if let Some(tx) = self.session_tx.take() {
+            let _ = tx.send(AudioChunk::End);
+        }
+        self.event_rx = None;
+        self.status = "監視中 (WS 切断済み / 次の発話で再接続)".to_string();
+    }
+
+    fn stop(&mut self) {
+        println!("[App] State: -> Idle (stopped by user)");
+        if let Some(ref router) = self.audio_router {
+            *router.lock().unwrap() = None;
+        }
+        if let Some(tx) = self.session_tx.take() {
+            let _ = tx.send(AudioChunk::End);
+        }
+        self.audio_router = None;
         if let Some(mut m) = self.monitor.take() {
             m.stop();
         }
@@ -360,18 +387,30 @@ impl eframe::App for App {
         if self.state == State::Listening {
             if let Some(ref m) = self.monitor {
                 if m.has_spoken() {
-                    println!("[App] Speech detected -> starting utterance session");
-                    self.start_utterance_session();
+                    println!("[App] Speech detected -> begin utterance");
+                    self.begin_utterance();
                 }
             }
         }
 
-        // --- 無音検出 (Speaking → Listening) ---
+        // --- 無音検出 (Speaking → Listening): 1.5s alpha 無音で utterance commit ---
         if self.state == State::Speaking {
             if let Some(ref m) = self.monitor {
-                if m.has_spoken() && m.is_speech_ended(self.config.silence_time) {
-                    self.end_utterance_session();
+                if m.has_spoken() && m.is_speech_ended(UTTERANCE_COMMIT_SILENCE_SECS) {
+                    self.commit_current_utterance();
                 }
+            }
+        }
+
+        // --- WS idle 切断: Listening 中に silence_time 秒 alpha 無音が続いたら閉じる ---
+        if self.state == State::Listening && self.session_tx.is_some() {
+            let silence_elapsed = self
+                .monitor
+                .as_ref()
+                .map(|m| m.silence_elapsed())
+                .unwrap_or(0.0);
+            if silence_elapsed >= self.config.silence_time {
+                self.close_idle_session();
             }
         }
 
@@ -578,8 +617,14 @@ impl eframe::App for App {
                             ui.add(egui::Slider::new(&mut self.s_alpha, -80.0..=0.0));
                             ui.add_space(4.0);
 
-                            ui.label(format!("無音継続時間 (秒): {:.1}", self.s_silence_time));
-                            ui.add(egui::Slider::new(&mut self.s_silence_time, 0.5..=5.0));
+                            ui.label(format!(
+                                "WS 自動切断までの無音時間 (秒): {:.0}",
+                                self.s_silence_time
+                            ));
+                            ui.add(
+                                egui::Slider::new(&mut self.s_silence_time, 60.0..=3600.0)
+                                    .logarithmic(true),
+                            );
                             ui.add_space(4.0);
 
                             ui.label(format!("発話閾値 β (dBFS): {:.1}", self.s_beta));

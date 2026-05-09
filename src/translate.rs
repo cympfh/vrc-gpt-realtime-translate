@@ -8,6 +8,9 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 #[derive(Debug)]
 pub enum AudioChunk {
     Data(Vec<f32>),
+    /// 発話区切り: input_audio_buffer.commit を送るが WS は維持
+    CommitUtterance,
+    /// セッション終了: WS を閉じる
     End,
 }
 
@@ -101,12 +104,29 @@ pub async fn run_translation_session(
                         break;
                     }
                 }
-                Some(AudioChunk::End) | None => {
+                Some(AudioChunk::CommitUtterance) => {
                     println!(
-                        "[Translate] Audio stream ended ({} chunks), waiting for server to drain...",
+                        "[Translate] Committing utterance ({} chunks so far, WS stays open)",
                         chunk_count
                     );
-                    // 送信済み音声の翻訳をサーバーが返し終わるまで待つ
+                    let msg = json!({
+                        "type": "session.input_audio_buffer.commit"
+                    });
+                    if let Err(e) = write.send(Message::Text(msg.to_string().into())).await {
+                        eprintln!("[Translate] Commit send failed: {}", e);
+                        let _ = event_tx_clone
+                            .send(TranslateEvent::Error(format!("Commit send failed: {}", e)));
+                        break;
+                    }
+                }
+                Some(AudioChunk::End) | None => {
+                    println!(
+                        "[Translate] Session ending ({} chunks), waiting for server to drain...",
+                        chunk_count
+                    );
+                    // 最後の commit を送ってから drain 待ち
+                    let commit = json!({ "type": "session.input_audio_buffer.commit" });
+                    let _ = write.send(Message::Text(commit.to_string().into())).await;
                     tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
                     println!("[Translate] Closing WebSocket");
                     let _ = write.send(Message::Close(None)).await;

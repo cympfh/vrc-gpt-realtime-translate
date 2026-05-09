@@ -50,7 +50,6 @@ impl AudioMonitor {
         *self.last_beta_time.lock().unwrap() = None;
     }
 
-    #[allow(dead_code)]
     pub fn silence_elapsed(&self) -> f32 {
         let t = self.last_sound_time.lock().unwrap();
         t.elapsed().as_secs_f32()
