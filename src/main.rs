@@ -94,6 +94,7 @@ struct App {
     audio_tx: Option<UnboundedSender<AudioChunk>>,
     event_rx: Option<UnboundedReceiver<TranslateEvent>>,
     tokio_rt: Option<tokio::runtime::Runtime>,
+    osc_client: Option<OscClient>,
 
     translated_text: String,
     status: String,
@@ -140,6 +141,7 @@ impl App {
             audio_tx: None,
             event_rx: None,
             tokio_rt: None,
+            osc_client: None,
             translated_text: String::new(),
             status: String::new(),
             available_devices,
@@ -161,6 +163,15 @@ impl App {
 
     /// マイク監視を開始する。bridge タスクは audio_router を経由して per-utterance チャンネルへ転送。
     fn start_listening(&mut self) {
+        // OSC クライアント（使い回し）を作成
+        match OscClient::new(self.config.osc_port) {
+            Ok(c) => self.osc_client = Some(c),
+            Err(e) => {
+                self.status = format!("OSC 初期化失敗: {}", e);
+                return;
+            }
+        }
+
         let (raw_tx, mut raw_rx) = unbounded_channel::<Vec<f32>>();
 
         let alpha = self.config.alpha_amplitude();
@@ -266,6 +277,7 @@ impl App {
         if let Some(rt) = self.tokio_rt.take() {
             rt.shutdown_background();
         }
+        self.osc_client = None;
         self.state = State::Idle;
         self.status = String::new();
     }
@@ -327,10 +339,10 @@ impl eframe::App for App {
                     }
                     TranslateEvent::TextDelta(delta) => {
                         self.translated_text.push_str(&delta);
-                        if let Err(e) = OscClient::new(self.config.osc_port)
-                            .send_chatbox(&self.translated_text)
-                        {
-                            eprintln!("[App] OSC send error: {}", e);
+                        if let Some(ref client) = self.osc_client {
+                            if let Err(e) = client.send_chatbox(&self.translated_text) {
+                                eprintln!("[App] OSC send error: {}", e);
+                            }
                         }
                     }
                     TranslateEvent::Disconnected => {
@@ -644,10 +656,18 @@ impl eframe::App for App {
                                 self.config.alpha = self.s_alpha;
                                 self.config.silence_time = self.s_silence_time;
                                 self.config.beta = self.s_beta;
+                                let osc_port_changed = self.config.osc_port != self.s_osc_port;
                                 self.config.osc_port = self.s_osc_port;
                                 self.config.target_lang = self.s_target_lang.trim().to_string();
                                 if let Err(e) = self.config.save() {
                                     eprintln!("Config save failed: {}", e);
+                                }
+                                // Listening 中に OSC port が変わったら再生成
+                                if osc_port_changed && self.osc_client.is_some() {
+                                    match OscClient::new(self.config.osc_port) {
+                                        Ok(c) => self.osc_client = Some(c),
+                                        Err(e) => eprintln!("[App] OSC rebuild failed: {}", e),
+                                    }
                                 }
                                 self.show_settings = false;
                             }
